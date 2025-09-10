@@ -7,7 +7,15 @@ data class LoginRequest(val email: String, val password: String)
 data class LoginResponse(val access_token: String, val user: User)
 data class User(val id: Int, val email: String, val full_name: String, val role: String)
 data class ClockRequest(val latitude: Double, val longitude: Double)
-data class ClockResponse(val message: String, val is_valid: Boolean? = null)
+data class ClockResponse(
+    val message: String, 
+    val is_valid: Boolean? = null,
+    val action: String? = null,
+    val time_eat: String? = null,
+    val status: String? = null,
+    val total_hours: Double? = null,
+    val break_type: String? = null
+)
 data class AttendanceRecord(
     val id: Int,
     val clock_in: String,
@@ -54,6 +62,17 @@ data class LeaveBalance(
     val year: Int
 )
 
+data class BreakStatus(
+    val current_time_eat: String,
+    val user_on_break: Boolean,
+    val is_break_time: Boolean,
+    val break_type: String?,
+    val time_remaining_minutes: Int?,
+    val next_break: String?,
+    val time_until_minutes: Int?,
+    val message: String
+)
+
 interface ApiService {
     @POST("api/login")
     suspend fun login(@Body request: LoginRequest): Response<LoginResponse>
@@ -70,16 +89,9 @@ interface ApiService {
         @Body request: ClockRequest
     ): Response<ClockResponse>
     
-    @POST("api/break-start")
-    suspend fun startBreak(
-        @Header("Authorization") token: String,
-        @Body request: ClockRequest
-    ): Response<ClockResponse>
-    
-    @POST("api/break-end")
-    suspend fun endBreak(
-        @Header("Authorization") token: String,
-        @Body request: ClockRequest
+    @POST("api/check-auto-breaks")
+    suspend fun checkAutoBreaks(
+        @Header("Authorization") token: String
     ): Response<ClockResponse>
     
     @POST("api/random-checkin")
@@ -106,6 +118,17 @@ interface ApiService {
         @Header("Authorization") token: String,
         @Body request: LeaveRequest
     ): Response<ClockResponse>
+    
+    @POST("api/check-auto-attendance")
+    suspend fun checkAutoAttendance(
+        @Header("Authorization") token: String,
+        @Body request: ClockRequest
+    ): Response<ClockResponse>
+    
+    @GET("api/break-status")
+    suspend fun getBreakStatus(
+        @Header("Authorization") token: String
+    ): Response<BreakStatus>
     
     @GET("api/leave-requests")
     suspend fun getLeaveRequests(

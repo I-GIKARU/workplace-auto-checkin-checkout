@@ -19,11 +19,8 @@ class Repository {
     suspend fun clockOut(token: String, lat: Double, lng: Double) = 
         api.clockOut("Bearer $token", ClockRequest(lat, lng))
     
-    suspend fun startBreak(token: String, lat: Double, lng: Double) = 
-        api.startBreak("Bearer $token", ClockRequest(lat, lng))
-    
-    suspend fun endBreak(token: String, lat: Double, lng: Double) = 
-        api.endBreak("Bearer $token", ClockRequest(lat, lng))
+    suspend fun checkAutoBreaks(token: String) = 
+        api.checkAutoBreaks("Bearer $token")
     
     suspend fun randomCheckIn(token: String, lat: Double, lng: Double) = 
         api.randomCheckIn("Bearer $token", ClockRequest(lat, lng))
@@ -39,6 +36,12 @@ class Repository {
     
     suspend fun submitLeaveRequest(token: String, leaveType: String, startDate: String, endDate: String, reason: String) = 
         api.submitLeaveRequest("Bearer $token", LeaveRequest(leaveType, startDate, endDate, reason))
+    
+    suspend fun checkAutoAttendance(token: String, lat: Double, lng: Double) = 
+        api.checkAutoAttendance("Bearer $token", ClockRequest(lat, lng))
+    
+    suspend fun getBreakStatus(token: String) = 
+        api.getBreakStatus("Bearer $token")
     
     suspend fun getLeaveRequests(token: String) = 
         api.getLeaveRequests("Bearer $token")

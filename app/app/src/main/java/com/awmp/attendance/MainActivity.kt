@@ -1,6 +1,7 @@
 package com.awmp.attendance
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.os.Bundle
@@ -62,6 +63,7 @@ class MainActivity : ComponentActivity() {
         var showLeaveScreen by remember { mutableStateOf(false) }
         var leaveBalance by remember { mutableStateOf<LeaveBalance?>(null) }
         var leaveRequests by remember { mutableStateOf<List<LeaveRequestResponse>>(emptyList()) }
+        var breakStatus by remember { mutableStateOf("Break Schedule: Tea 10:30-11:00 AM • Lunch 12:00-2:00 PM EAT") }
         
         LaunchedEffect(isLoggedIn) {
             if (isLoggedIn) {
@@ -75,9 +77,14 @@ class MainActivity : ComponentActivity() {
                     notifications = notifs
                 }
                 loadHolidays()
+                checkAutoBreaks(token)
+                checkAutoAttendance(token)
                 loadLeaveData(token) { balance, requests ->
                     leaveBalance = balance
                     leaveRequests = requests
+                }
+                loadBreakStatus(token) { status ->
+                    breakStatus = status
                 }
             }
         }
@@ -92,6 +99,12 @@ class MainActivity : ComponentActivity() {
                             isLoggedIn = true
                             token = loginToken
                             user = loginUser
+                            
+                            // Store token for background service
+                            storeAuthToken(loginToken)
+                            
+                            // Start location service for auto attendance
+                            LocationService.startService(this@MainActivity)
                         }
                     }
                 },
@@ -158,11 +171,16 @@ class MainActivity : ComponentActivity() {
                         isLoggedIn = false
                         token = ""
                         user = null
+                        
+                        // Stop location service on logout
+                        LocationService.stopService(this@MainActivity)
+                        clearAuthToken()
                     },
                     attendanceRecords = attendanceRecords,
                     notifications = notifications,
                     isOnBreak = isOnBreak,
-                    isLoading = isLoading
+                    isLoading = isLoading,
+                    breakStatus = breakStatus
                 )
             }
         }
@@ -202,20 +220,9 @@ class MainActivity : ComponentActivity() {
     }
     
     private fun handleBreakAction(token: String, isOnBreak: Boolean, callback: (Boolean) -> Unit) {
-        getCurrentLocation { lat, lng ->
-            lifecycleScope.launch {
-                try {
-                    val response = if (isOnBreak) {
-                        repository.endBreak(token, lat, lng)
-                    } else {
-                        repository.startBreak(token, lat, lng)
-                    }
-                    callback(response.isSuccessful)
-                } catch (e: Exception) {
-                    callback(false)
-                }
-            }
-        }
+        // Breaks are now automatic - just check status
+        checkAutoBreaks(token)
+        callback(true)
     }
     
     private fun handleRandomCheckIn(token: String, callback: (Boolean) -> Unit) {
@@ -283,6 +290,53 @@ class MainActivity : ComponentActivity() {
         }
     }
     
+    private fun checkAutoBreaks(token: String) {
+        lifecycleScope.launch {
+            try {
+                val response = repository.checkAutoBreaks(token)
+                if (response.isSuccessful) {
+                    Log.d("AWMP", "Auto break check: ${response.body()?.message}")
+                }
+            } catch (e: Exception) {
+                Log.e("AWMP", "Auto break check error: ${e.message}", e)
+            }
+        }
+    }
+    
+    private fun checkAutoAttendance(token: String) {
+        getCurrentLocation { lat, lng ->
+            lifecycleScope.launch {
+                try {
+                    val response = repository.checkAutoAttendance(token, lat, lng)
+                    if (response.isSuccessful) {
+                        val result = response.body()
+                        Log.d("AWMP", "Auto attendance: ${result?.message}")
+                    }
+                } catch (e: Exception) {
+                    Log.e("AWMP", "Auto attendance error: ${e.message}", e)
+                }
+            }
+        }
+    }
+    
+    private fun loadBreakStatus(token: String, callback: (String) -> Unit) {
+        lifecycleScope.launch {
+            try {
+                val response = repository.getBreakStatus(token)
+                if (response.isSuccessful) {
+                    val status = response.body()
+                    val message = status?.message ?: "Break Schedule: Tea 10:30-11:00 AM • Lunch 12:00-2:00 PM EAT"
+                    callback(message)
+                } else {
+                    callback("Break Schedule: Tea 10:30-11:00 AM • Lunch 12:00-2:00 PM EAT")
+                }
+            } catch (e: Exception) {
+                Log.e("AWMP", "Load break status error: ${e.message}", e)
+                callback("Break Schedule: Tea 10:30-11:00 AM • Lunch 12:00-2:00 PM EAT")
+            }
+        }
+    }
+    
     private fun handleLeaveSubmission(token: String, leaveType: String, startDate: String, endDate: String, reason: String, callback: (Boolean) -> Unit) {
         lifecycleScope.launch {
             try {
@@ -333,5 +387,15 @@ class MainActivity : ComponentActivity() {
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
         ))
+    }
+    
+    private fun storeAuthToken(token: String) {
+        val prefs = getSharedPreferences("awmp_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("auth_token", token).apply()
+    }
+    
+    private fun clearAuthToken() {
+        val prefs = getSharedPreferences("awmp_prefs", Context.MODE_PRIVATE)
+        prefs.edit().remove("auth_token").apply()
     }
 }

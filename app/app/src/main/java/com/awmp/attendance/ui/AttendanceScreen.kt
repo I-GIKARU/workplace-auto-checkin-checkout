@@ -26,7 +26,8 @@ fun AttendanceScreen(
     attendanceRecords: List<AttendanceRecord>,
     notifications: List<Notification>,
     isOnBreak: Boolean = false,
-    isLoading: Boolean = false
+    isLoading: Boolean = false,
+    breakStatus: String = "Break Schedule: Tea 10:30-11:00 AM • Lunch 12:00-2:00 PM EAT"
 ) {
     Column(
         modifier = Modifier
@@ -123,15 +124,24 @@ fun AttendanceScreen(
                     }
                     
                     if (!isClockIn) {
-                        Button(
-                            onClick = onBreakAction,
-                            enabled = !isLoading,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.White,
-                                contentColor = Color(0xFFFF9800)
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isOnBreak) Color(0xFFFF9800) else Color(0xFFE8F5E8)
                             )
                         ) {
-                            Text(if (isOnBreak) "End Break" else "Start Break")
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = if (isOnBreak) "🍵 Currently on Break" else "⏰ Break Status",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (isOnBreak) Color.White else Color.Black
+                                )
+                                Text(
+                                    text = breakStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isOnBreak) Color.White else Color.Gray
+                                )
+                            }
                         }
                     }
                 }

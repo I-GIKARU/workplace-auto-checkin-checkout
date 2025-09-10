@@ -55,13 +55,15 @@ async def login(user: UserLogin, db: Session = Depends(get_db)):
 
 @app.post("/api/clock-in")
 async def clock_in(data: ClockInOut, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    # Check if today is a holiday
-    today = datetime.date.today()
-    holiday = db.query(Holiday).filter(Holiday.date == today, Holiday.is_active == True).first()
-    if holiday:
-        raise HTTPException(status_code=400, detail=f"Cannot clock in on holiday: {holiday.name}")
+    from utils import get_eat_now, is_weekend_or_holiday, is_late_arrival
+    
+    # Check if today is a weekend or holiday
+    now_eat = get_eat_now()
+    if is_weekend_or_holiday(now_eat, db):
+        raise HTTPException(status_code=400, detail="Cannot clock in on weekends or holidays")
     
     # Check if already clocked in today
+    today = now_eat.date()
     existing = db.query(AttendanceRecord).filter(
         AttendanceRecord.user_id == current_user.id,
         AttendanceRecord.clock_in >= today,
@@ -74,7 +76,7 @@ async def clock_in(data: ClockInOut, db: Session = Depends(get_db), current_user
     # Validate geofence
     is_valid = is_within_geofence(data.latitude, data.longitude, db)
     
-    clock_in_time = datetime.datetime.utcnow()
+    clock_in_time = now_eat
     record = AttendanceRecord(
         user_id=current_user.id,
         clock_in=clock_in_time,
@@ -84,21 +86,33 @@ async def clock_in(data: ClockInOut, db: Session = Depends(get_db), current_user
     )
     db.add(record)
     
-    # Check for late arrival and notify admins
-    if is_late_arrival(clock_in_time):
+    # Check for late arrival with detailed status
+    late_status = is_late_arrival(clock_in_time)
+    if late_status["is_late"]:
         admins = db.query(User).filter(User.role == "admin").all()
         for admin in admins:
             create_notification(
                 db, admin.id, 
-                f"{current_user.full_name} arrived late at {clock_in_time.strftime('%H:%M')}",
+                f"{current_user.full_name} arrived {late_status['minutes_late']} minutes late at {clock_in_time.strftime('%H:%M')} EAT",
                 "late_arrival"
             )
+    elif late_status["status"] == "grace_period":
+        # Log grace period arrival but don't alert admin
+        print(f"Grace period arrival: {current_user.full_name} - {late_status['minutes_late']} minutes")
     
     db.commit()
-    return {"message": "Clocked in successfully", "is_valid": is_valid}
+    return {
+        "message": "Clocked in successfully", 
+        "is_valid": is_valid,
+        "time_eat": clock_in_time.strftime("%H:%M EAT"),
+        "status": late_status["status"]
+    }
 
 @app.post("/api/clock-out")
 async def clock_out(data: ClockInOut, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    from utils import get_eat_now, is_early_departure, calculate_work_hours
+    import pytz
+    
     record = db.query(AttendanceRecord).filter(
         AttendanceRecord.user_id == current_user.id,
         AttendanceRecord.clock_out.is_(None)
@@ -107,41 +121,219 @@ async def clock_out(data: ClockInOut, db: Session = Depends(get_db), current_use
     if not record:
         raise HTTPException(status_code=400, detail="No active clock-in found")
     
-    clock_out_time = datetime.datetime.utcnow()
+    clock_out_time = get_eat_now()
     record.clock_out = clock_out_time
     
-    # Check for early departure and notify admins
-    if is_early_departure(clock_out_time):
+    # Ensure clock_in is timezone-aware for calculations
+    clock_in_aware = record.clock_in
+    if clock_in_aware.tzinfo is None:
+        clock_in_aware = pytz.UTC.localize(clock_in_aware)
+    
+    # Calculate work hours
+    work_stats = calculate_work_hours(clock_in_aware, clock_out_time, record.break_start, record.break_end)
+    
+    # Check for early departure with detailed status
+    departure_status = is_early_departure(clock_out_time)
+    if departure_status["is_early"]:
         admins = db.query(User).filter(User.role == "admin").all()
         for admin in admins:
             create_notification(
                 db, admin.id,
-                f"{current_user.full_name} left early at {clock_out_time.strftime('%H:%M')}",
+                f"{current_user.full_name} left {departure_status['minutes_difference']} minutes early at {clock_out_time.strftime('%H:%M')} EAT",
                 "early_departure"
             )
+    elif departure_status["status"] == "overtime":
+        # Log overtime but don't alert (could be positive)
+        print(f"Overtime work: {current_user.full_name} - {departure_status['minutes_difference']} minutes")
     
     db.commit()
-    return {"message": "Clocked out successfully"}
+    return {
+        "message": "Clocked out successfully",
+        "time_eat": clock_out_time.strftime("%H:%M EAT"),
+        "total_hours": work_stats["total_hours"],
+        "status": departure_status["status"]
+    }
 
-@app.post("/api/break-start")
-async def start_break(data: ClockInOut, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+@app.post("/api/check-auto-attendance")
+async def check_auto_attendance(data: ClockInOut, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Check and automatically manage clock-in/out based on location and time"""
+    from utils import get_eat_now, should_auto_clock_in, should_auto_clock_out, is_late_arrival, is_early_departure, calculate_work_hours
+    import pytz
+    
+    now_eat = get_eat_now()
+    user_location = (data.latitude, data.longitude)
+    
+    # Check if user has active attendance record
+    active_record = db.query(AttendanceRecord).filter(
+        AttendanceRecord.user_id == current_user.id,
+        AttendanceRecord.clock_out.is_(None)
+    ).first()
+    
+    if not active_record:
+        # Check if should auto clock-in
+        clock_in_check = should_auto_clock_in(now_eat, user_location, db)
+        if clock_in_check["should_clock_in"]:
+            # Auto clock-in
+            record = AttendanceRecord(
+                user_id=current_user.id,
+                clock_in=now_eat,
+                latitude=data.latitude,
+                longitude=data.longitude,
+                is_valid=True
+            )
+            db.add(record)
+            
+            # Check for late arrival
+            late_status = is_late_arrival(now_eat)
+            if late_status["is_late"]:
+                admins = db.query(User).filter(User.role == "admin").all()
+                for admin in admins:
+                    create_notification(
+                        db, admin.id,
+                        f"{current_user.full_name} auto-clocked in late: {late_status['minutes_late']} minutes",
+                        "auto_late_arrival"
+                    )
+            
+            db.commit()
+            return {
+                "action": "auto_clock_in",
+                "message": clock_in_check["message"],
+                "time_eat": now_eat.strftime("%H:%M EAT"),
+                "status": late_status["status"]
+            }
+        else:
+            return {"action": "none", "message": clock_in_check["reason"]}
+    
+    else:
+        # Check if should auto clock-out
+        clock_out_check = should_auto_clock_out(now_eat, user_location, active_record.clock_in, db)
+        if clock_out_check["should_clock_out"]:
+            # Auto clock-out
+            active_record.clock_out = now_eat
+            
+            # Calculate work hours
+            clock_in_aware = active_record.clock_in
+            if clock_in_aware.tzinfo is None:
+                clock_in_aware = pytz.UTC.localize(clock_in_aware)
+            work_stats = calculate_work_hours(clock_in_aware, now_eat, active_record.break_start, active_record.break_end)
+            
+            # Check for early departure
+            departure_status = is_early_departure(now_eat)
+            if departure_status["is_early"]:
+                admins = db.query(User).filter(User.role == "admin").all()
+                for admin in admins:
+                    create_notification(
+                        db, admin.id,
+                        f"{current_user.full_name} auto-clocked out early: {departure_status['minutes_difference']} minutes",
+                        "auto_early_departure"
+                    )
+            
+            db.commit()
+            return {
+                "action": "auto_clock_out",
+                "message": clock_out_check["message"],
+                "time_eat": now_eat.strftime("%H:%M EAT"),
+                "total_hours": work_stats["total_hours"],
+                "status": departure_status["status"]
+            }
+        else:
+            return {"action": "none", "message": "No auto clock-out needed"}
+
+@app.get("/api/break-status")
+async def get_break_status(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Get current break status with countdown timer"""
+    from utils import get_eat_now, get_current_break_status
+    
+    now_eat = get_eat_now()
+    break_status = get_current_break_status(now_eat)
+    
+    # Check if user is actually on break
+    record = db.query(AttendanceRecord).filter(
+        AttendanceRecord.user_id == current_user.id,
+        AttendanceRecord.clock_out.is_(None)
+    ).first()
+    
+    user_on_break = False
+    if record and record.break_start and not record.break_end:
+        user_on_break = True
+    
+    return {
+        "current_time_eat": now_eat.strftime("%H:%M EAT"),
+        "user_on_break": user_on_break,
+        **break_status
+    }
+
+@app.post("/api/check-auto-breaks")
+async def check_auto_breaks(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Check and automatically manage breaks based on EAT schedule"""
+    from utils import get_eat_now, should_auto_start_break
+    from datetime import time
+    import pytz
+    
+    # Get active attendance record
     record = db.query(AttendanceRecord).filter(
         AttendanceRecord.user_id == current_user.id,
         AttendanceRecord.clock_out.is_(None)
     ).first()
     
     if not record:
-        raise HTTPException(status_code=400, detail="No active clock-in found")
+        return {"message": "No active clock-in found"}
     
+    now_eat = get_eat_now()
+    
+    # Check if currently on break
     if record.break_start and not record.break_end:
-        raise HTTPException(status_code=400, detail="Break already started")
+        # Auto-end break based on time (tea at 11:00 AM, lunch at 2:00 PM)
+        current_time = now_eat.astimezone(pytz.timezone('Africa/Nairobi')).time()
+        break_start_time = record.break_start.astimezone(pytz.timezone('Africa/Nairobi')).time()
+        
+        # End tea break at 11:00 AM
+        if time(10, 30) <= break_start_time <= time(11, 0) and current_time >= time(11, 0):
+            record.break_end = now_eat
+            db.commit()
+            return {
+                "action": "break_ended",
+                "break_type": "tea",
+                "message": "Tea break ended automatically",
+                "time_eat": now_eat.strftime("%H:%M EAT")
+            }
+        
+        # End lunch break at 2:00 PM
+        if time(12, 0) <= break_start_time <= time(14, 0) and current_time >= time(14, 0):
+            record.break_end = now_eat
+            db.commit()
+            return {
+                "action": "break_ended", 
+                "break_type": "lunch",
+                "message": "Lunch break ended automatically",
+                "time_eat": now_eat.strftime("%H:%M EAT")
+            }
+        
+        return {"message": "Currently on break", "status": "on_break"}
     
-    record.break_start = datetime.datetime.utcnow()
-    db.commit()
-    return {"message": "Break started"}
+    # Check if break should auto-start
+    start_check = should_auto_start_break(now_eat, record.break_start)
+    if start_check["should_start"]:
+        record.break_start = now_eat
+        record.break_end = None
+        db.commit()
+        return {
+            "action": "break_started",
+            "break_type": start_check["break_type"],
+            "message": start_check["message"],
+            "time_eat": now_eat.strftime("%H:%M EAT")
+        }
+    
+    return {
+        "message": "No break action needed",
+        "current_time_eat": now_eat.strftime("%H:%M EAT")
+    }
 
 @app.post("/api/break-end")
 async def end_break(data: ClockInOut, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    from utils import get_eat_now
+    import pytz
+    
     record = db.query(AttendanceRecord).filter(
         AttendanceRecord.user_id == current_user.id,
         AttendanceRecord.clock_out.is_(None)
@@ -153,9 +345,43 @@ async def end_break(data: ClockInOut, db: Session = Depends(get_db), current_use
     if record.break_end:
         raise HTTPException(status_code=400, detail="Break already ended")
     
-    record.break_end = datetime.datetime.utcnow()
+    now_eat = get_eat_now()
+    record.break_end = now_eat
+    
+    # Calculate break duration
+    break_duration = (now_eat - record.break_start).total_seconds() / 60
+    
+    # Determine break type based on start time
+    break_start_eat = record.break_start.astimezone(pytz.timezone('Africa/Nairobi'))
+    start_time = break_start_eat.time()
+    
+    if time(10, 30) <= start_time <= time(11, 0):
+        break_type = "tea"
+        max_duration = 30  # 30 minutes for tea
+    elif time(12, 0) <= start_time <= time(14, 0):
+        break_type = "lunch"
+        max_duration = 120  # 2 hours for lunch
+    else:
+        break_type = "break"
+        max_duration = 60
+    
+    # Check if break was too long
+    if break_duration > max_duration:
+        admins = db.query(User).filter(User.role == "admin").all()
+        for admin in admins:
+            create_notification(
+                db, admin.id,
+                f"{current_user.full_name} took extended {break_type} break: {int(break_duration)} minutes",
+                "extended_break"
+            )
+    
     db.commit()
-    return {"message": "Break ended"}
+    return {
+        "message": f"{break_type.title()} break ended",
+        "break_type": break_type,
+        "duration_minutes": int(break_duration),
+        "time_eat": now_eat.strftime("%H:%M EAT")
+    }
 
 @app.post("/api/random-checkin")
 async def random_checkin(data: ClockInOut, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
